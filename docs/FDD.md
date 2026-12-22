@@ -5,7 +5,7 @@
 | Campo | Valor |
 |---|---|
 | **Feature** | Sistema de Webhooks *Outbound* de Notificação de Pedidos |
-| **Versão** | 1.0 (rascunho acionável para implementação) |
+| **Versão** | 1.0 |
 | **Base arquitetural** | [docs/RFC.md](RFC.md) e ADRs [ADR-001](adrs/ADR-001-padrao-outbox-no-mysql.md) a [ADR-008](adrs/ADR-008-ordenacao-implicita-por-pedido-em-single-worker.md) |
 | **Base de código** | `order-management-api` (Node.js `>=20`, TypeScript 5.6, Express 4.21, Prisma 5.22, MySQL) |
 | **Prazo estimado** | 3 sprints (incluindo 2 dias úteis de revisão de segurança pela Sofia) (`[09:46]–[09:47]`) |
@@ -14,7 +14,7 @@
 
 ---
 
-## 1. Contexto e Motivação Técnica
+## 1. Contexto e motivação técnica
 
 O Order Management System (OMS) gerencia o ciclo de vida de pedidos em `src/modules/orders/order.service.ts` usando transações Prisma sobre MySQL. Atualmente não existe qualquer mecanismo de publicação de eventos ou notificações externas. Clientes B2B (Atlas Comercial, MaxDistribuição e Nova Cargo) consultam `GET /api/v1/orders` em *polling* contínuo para descobrir mudanças de status (`[09:00] Marcos`).
 
@@ -22,7 +22,7 @@ Este documento especifica **como implementar** o subsistema de webhooks *outboun
 
 ---
 
-## 2. Objetivos Técnicos
+## 2. Objetivos técnicos
 
 1. **Atomicidade pedido ↔ evento:** garantir que nenhuma transição de status em `OrderService.changeStatus` seja commitada sem o registro correspondente na `webhook_outbox` (quando houver webhook ativo inscrito naquele status), e que qualquer falha na outbox cause rollback completo da transação (`[09:06]`, `[09:40]–[09:41]`).
 2. **Latência inferior a 10 segundos:** entregar eventos via worker em polling de **2 segundos** (`[09:02]`, `[09:09]–[09:10]`) com timeout HTTP de **10 segundos** (`[09:42]`).
@@ -33,7 +33,7 @@ Este documento especifica **como implementar** o subsistema de webhooks *outboun
 
 ---
 
-## 3. Escopo e Exclusões
+## 3. Escopo e exclusões
 
 ### Incluído
 - CRUD autenticado de configurações de webhook por `customerId` (`POST`, `GET`, `PATCH`, `DELETE`).
@@ -56,29 +56,14 @@ Este documento especifica **como implementar** o subsistema de webhooks *outboun
 
 ---
 
-## 4. Modelagem de Dados (Prisma / MySQL)
+## 4. Fluxos detalhados (criação do evento na outbox, processamento pelo worker, retry, DLQ)
 
-Todas as tabelas seguem o padrão UUID (`@id @default(uuid()) @db.Char(36)`) e snake_case via `@@map`, conforme `prisma/schema.prisma` (`[09:51] Larissa`). Os nomes de colunas auxiliares além dos citados explicitamente na reunião são **(propostos)** para suportar os requisitos fechados:
-
-| Modelo / Tabela | Finalidade | Campos principais e índices |
-|---|---|---|
-| `WebhookEndpoint` (`webhook_endpoints`) **(proposto)** | Configuração de destino e *secret* por cliente (`[09:21] Bruno`) | `id` (UUID), `customerId` (FK `customers.id`), `url` (`VarChar(2048)`, HTTPS validado), `secret` (`VarChar(255)` — ativa), `previousSecret` (`VarChar(255)?` — durante rotação), `previousSecretExpiresAt` (`DateTime?` — rotação + 24h), `events` (`Json` — array de `OrderStatus`), `active` (`Boolean`, default `true`), `createdAt`, `updatedAt`. Índices: `[customerId, active]`. |
-| `WebhookOutbox` (`webhook_outbox`) | Fila transacional de eventos pendentes/processados (`[09:06]`, `[09:08]`) | `id` (UUID — mesmo valor de `event_id`/`X-Event-Id`), `webhookEndpointId` (FK), `orderId` (UUID), `eventType` (`"order.status_changed"`), `payload` (`Json` — snapshot renderizado na inserção), `status` (`PENDING`, `PROCESSING`, `FAILED`, `DELIVERED` — `[09:08] Diego`), `attempts` (`Int`, default `0`), `nextAttemptAt` (`DateTime`, default `now()`), `lastError` (`Text?`), `createdAt`, `updatedAt`. Índices: `[status, nextAttemptAt, createdAt]` e `[createdAt]`. |
-| `WebhookDelivery` (`webhook_deliveries`) **(proposto)** | Histórico das tentativas de envio para consulta via `GET /webhooks/:id/deliveries` (`[09:34] Marcos`) | `id` (UUID), `outboxId` (UUID), `webhookEndpointId` (FK), `eventId` (UUID), `attempt` (`Int`), `success` (`Boolean`), `requestPayload` (`Json`), `responseStatus` (`Int?`), `responseBody` (`Text?`), `durationMs` (`Int`), `errorMessage` (`Text?`), `createdAt`. Índices: `[webhookEndpointId, createdAt]`, `[eventId]`. |
-| `WebhookDeadLetter` (`webhook_dead_letter`) | Eventos em falha permanente após 5 retries (`[09:18] Diego`) | `id` (UUID), `originalOutboxId` (UUID), `webhookEndpointId` (FK), `eventId` (UUID), `orderId` (UUID), `payload` (`Json`), `failureReason` (`Text`), `attempts` (`Int`), `failedAt` (`DateTime`, default `now()`), `replayedAt` (`DateTime?`), `replayedById` (`String?` FK `users.id`). Índices: `[webhookEndpointId]`, `[failedAt]`. |
-
-> **Atenção sobre `webhook_outbox.status`:** os estados `PENDING`, `PROCESSING`, `FAILED`, `DELIVERED` refletem os estados citados em `[09:08] Diego` (`pendente`, `processando`, `falhou`, `entregue`), usando `UPPER_SNAKE_CASE` para seguir o padrão de `OrderStatus` e `UserRole` em `prisma/schema.prisma`.
-
----
-
-## 5. Fluxos Detalhados
-
-### 5.1 Criação do evento na outbox (dentro de `OrderService.changeStatus`)
+### 4.1 Criação do evento na outbox (dentro de `OrderService.changeStatus`)
 
 1. `OrderService.changeStatus(id, input, userId)` abre `this.prisma.$transaction(async (tx) => ...)`.
 2. Valida existência do pedido, `from !== to`, `canTransition(from, to)` e executa débito/reposição de estoque se aplicável (`shouldDebitStock` / `shouldReplenishStock`).
 3. Atualiza `orders.status` e cria registro em `order_status_history`.
-4. Chama `publishWebhookEvent(tx, updatedOrder, from, to)` (`[09:41] Bruno`):
+4. Chama `publishWebhookEvent(tx, refreshed, from, to)` (`[09:41] Bruno`):
    - Busca `webhook_endpoints` ativos (`active = true`) do `order.customerId`.
    - **Filtra na inserção:** seleciona apenas endpoints cuja lista `events` contenha `to` (`[09:33]–[09:34]`). Se nenhum endpoint assinar esse status, retorna sem inserir linhas.
    - Para cada endpoint elegível:
@@ -90,7 +75,7 @@ Todas as tabelas seguem o padrão UUID (`@id @default(uuid()) @db.Char(36)`) e s
 
 > **Nota de granularidade de `event_id`:** como cada endpoint elegível gera uma linha própria na `webhook_outbox`, cada entrega possui seu próprio UUID (`event_id`), ciclo de retry e histórico independentes. Assim, a falha de um endpoint do cliente não atrasa nem reenvia eventos para outro endpoint saudável do mesmo cliente.
 
-### 5.2 Processamento pelo worker (`src/worker.ts`)
+### 4.2 Processamento pelo worker (`src/worker.ts`)
 
 ```mermaid
 sequenceDiagram
@@ -119,13 +104,13 @@ sequenceDiagram
     end
 ```
 
-- **Tamanho do batch **(proposto)**:** `20` eventos por ciclo (parametrizável via env), garantindo lote pequeno como pedido em `[09:08] Diego`.
+- **Tamanho do batch (proposto):** `20` eventos por ciclo (parametrizável via env), garantindo lote pequeno como pedido em `[09:08] Diego`.
 - **Single-worker:** apenas uma instância de `src/worker.ts` deve ser executada na v1 para preservar ordenação implícita por `order_id` (`[09:12]–[09:13]`, ver [ADR-008](adrs/ADR-008-ordenacao-implicita-por-pedido-em-single-worker.md)).
 - **Assinatura HMAC-SHA256:** calculada com `crypto.createHmac('sha256', secret)` sobre o corpo JSON serializado (e enviada em `X-Signature`). O detalhe exato da convenção de verificação durante o *grace period* de 24h (ex.: se o header suportará dupla assinatura ou qual secret usar) será validado na revisão de segurança de 2 dias úteis da Sofia (`[09:21]–[09:22]`, `[09:46]`).
 - **Segurança de resposta salva em `webhook_deliveries`:** recomenda-se limitar o tamanho armazenado do `responseBody` (ex.: primeiros bytes/caracteres) para evitar crescimento descontrolado no MySQL por respostas HTML extensas de proxies.
 - **Shutdown gracioso e recuperação de `PROCESSING`:** ao receber `SIGINT`/`SIGTERM` (mesmo padrão de `src/server.ts`), o worker interrompe o agendamento do próximo polling, aguarda a conclusão do evento em andamento e executa `prisma.$disconnect()`. Em caso de queda abrupta (`SIGKILL`/OOM) durante um envio, eventos que ficarem presos em `PROCESSING` devem ser recuperados (ex.: redefinindo para `PENDING` registros em `PROCESSING` na inicialização do *single-worker* ou cujo `updatedAt` exceda um *visibility timeout* superior ao timeout HTTP de 10s) **(proposto)**.
 
-### 5.3 Fluxo de retry e backoff exponencial
+### 4.3 Fluxo de retry e backoff exponencial
 
 Os intervalos de backoff após cada falha seguem exatamente `[09:17] Diego`:
 
@@ -138,7 +123,7 @@ Os intervalos de backoff após cada falha seguem exatamente `[09:17] Diego`:
 | Retry #4 (`attempts = 4`) | **2 horas** | ~2 h 36 min | Agenda retry #5 (+12 h) |
 | Retry #5 (`attempts = 5`) | **12 horas** | **~14 h 36 min** (~15 h) | Move para `webhook_dead_letter` |
 
-### 5.4 Fluxo de Dead Letter Queue (DLQ) e Replay Manual
+### 4.4 Fluxo de Dead Letter Queue (DLQ) e Replay Manual
 
 1. Quando a última tentativa (`attempts = 5`) falha, o worker executa uma transação Prisma:
    - Insere registro em `webhook_dead_letter` com `originalOutboxId`, `webhookEndpointId`, `eventId`, `orderId`, `payload` (snapshot original), `failureReason`, `attempts` e `failedAt`.
@@ -151,18 +136,18 @@ Os intervalos de backoff após cada falha seguem exatamente `[09:17] Diego`:
 
 ---
 
-## 6. Contratos Públicos
+## 5. Contratos públicos (endpoints HTTP com payloads de exemplo, headers, status codes, semântica)
 
 > **Prefixo de rota:** em `src/app.ts` (`app.use('/api/v1', buildApiRouter(controllers))`), todas as rotas da API são expostas sob `/api/v1`. Na transcrição os caminhos aparecem abreviados (ex.: `GET /webhooks/:id/deliveries`, `POST /admin/webhooks/dead-letter/:id/replay`), mas na implementação serão montados em `/api/v1/...`.
 > **Autenticação:** todos os endpoints abaixo usam `authenticate` (`Authorization: Bearer <jwt>`). O `customerId` **não** é extraído do JWT; é enviado explicitamente no body ou query string (`[09:31]–[09:32] Larissa`).
 
-### 6.1 `POST /api/v1/webhooks` — Cadastrar endpoint de webhook
+### 5.1 `POST /api/v1/webhooks` — Cadastrar endpoint de webhook
 
 - **Permissão:** qualquer usuário autenticado (`ADMIN` ou `OPERATOR`) (`[09:36]–[09:37]`).
 - **Headers:** `Authorization: Bearer <jwt>`, `Content-Type: application/json`.
 - **Semântica:** cria um endpoint ativo para o `customerId` informado, gera uma `secret` única criptograficamente aleatória e a devolve **apenas na resposta de criação** (`[09:31] Marcos`). A `url` deve usar `https://` (`[09:23] Sofia`).
 
-**Request (`201 Created`):**
+**Request:**
 ```json
 {
   "customerId": "8f2a4c10-6b9e-4d5a-9b12-1e3f5a7c9d01",
@@ -185,11 +170,26 @@ Os intervalos de backoff após cada falha seguem exatamente `[09:17] Diego`:
   "updatedAt": "2026-11-05T14:20:00.000Z"
 }
 ```
+**Response (`400 Bad Request`):**
+```json
+{
+  "error": {
+    "code": "VALIDATION_ERROR",
+    "message": "Validation failed",
+    "details": [
+      {
+        "path": "url",
+        "message": "Webhook URL must use https://"
+      }
+    ]
+  }
+}
+```
 - **Status codes:** `201 Created`, `400 Bad Request` (`VALIDATION_ERROR` / `WEBHOOK_INVALID_URL` / `WEBHOOK_INVALID_STATUS_FILTER`), `401 Unauthorized`, `404 Not Found` (`WEBHOOK_CUSTOMER_NOT_FOUND`).
 
 ---
 
-### 6.2 `GET /api/v1/webhooks` — Listar webhooks de um cliente
+### 5.2 `GET /api/v1/webhooks` — Listar webhooks de um cliente
 
 - **Permissão:** qualquer usuário autenticado.
 - **Query params:** `customerId` (UUID, obrigatório ou filtro — `[09:33] Bruno`), `active` (boolean opcional), `page` (default `1`), `pageSize` (default `20`, max `100`).
@@ -217,11 +217,20 @@ Os intervalos de backoff após cada falha seguem exatamente `[09:17] Diego`:
   }
 }
 ```
+**Response (`401 Unauthorized`):**
+```json
+{
+  "error": {
+    "code": "UNAUTHORIZED",
+    "message": "Missing or invalid Authorization header"
+  }
+}
+```
 - **Status codes:** `200 OK`, `400 Bad Request` (`VALIDATION_ERROR`), `401 Unauthorized`.
 
 ---
 
-### 6.3 `PATCH /api/v1/webhooks/:id` — Atualizar endpoint de webhook
+### 5.3 `PATCH /api/v1/webhooks/:id` — Atualizar endpoint de webhook
 
 - **Permissão:** qualquer usuário autenticado.
 - **Semântica:** atualização parcial de `url` (revalida `https://`), `events` e/ou `active` (`[09:33] Bruno`). Não altera `secret` (rotação tem endpoint dedicado).
@@ -246,19 +255,40 @@ Os intervalos de backoff após cada falha seguem exatamente `[09:17] Diego`:
   "updatedAt": "2026-11-06T09:10:00.000Z"
 }
 ```
+**Response (`404 Not Found`):**
+```json
+{
+  "error": {
+    "code": "WEBHOOK_NOT_FOUND",
+    "message": "Webhook endpoint not found"
+  }
+}
+```
 - **Status codes:** `200 OK`, `400 Bad Request` (`VALIDATION_ERROR` / `WEBHOOK_INVALID_URL`), `401 Unauthorized`, `404 Not Found` (`WEBHOOK_NOT_FOUND`).
 
 ---
 
-### 6.4 `DELETE /api/v1/webhooks/:id` — Remover endpoint de webhook
+### 5.4 `DELETE /api/v1/webhooks/:id` — Remover endpoint de webhook
 
 - **Permissão:** qualquer usuário autenticado.
 - **Semântica:** remove o cadastro do endpoint (`[09:33] Bruno`). Retorna `204 No Content`, seguindo o padrão de `OrderController.delete` (`src/modules/orders/order.controller.ts`).
+
+**Response (`204 No Content`):** sem corpo (`res.status(204).send()`).
+
+**Response (`404 Not Found`):**
+```json
+{
+  "error": {
+    "code": "WEBHOOK_NOT_FOUND",
+    "message": "Webhook endpoint not found"
+  }
+}
+```
 - **Status codes:** `204 No Content`, `400 Bad Request` (`VALIDATION_ERROR`), `401 Unauthorized`, `404 Not Found` (`WEBHOOK_NOT_FOUND`).
 
 ---
 
-### 6.5 `POST /api/v1/webhooks/:id/rotate-secret` *(path proposto)* — Rotacionar secret
+### 5.5 `POST /api/v1/webhooks/:id/rotate-secret` *(path proposto)* — Rotacionar secret
 
 - **Permissão:** qualquer usuário autenticado (`[09:21] Sofia`).
 - **Semântica:** gera nova `secret`, move a atual para `previousSecret` com `previousSecretExpiresAt = agora + 24h` (*grace period* de 24 horas para migração sem downtime — `[09:21]–[09:22] Sofia`).
@@ -277,7 +307,7 @@ Os intervalos de backoff após cada falha seguem exatamente `[09:17] Diego`:
 
 ---
 
-### 6.6 `GET /api/v1/webhooks/:id/deliveries` — Histórico das últimas 100 entregas
+### 5.6 `GET /api/v1/webhooks/:id/deliveries` — Histórico das últimas 100 entregas
 
 - **Permissão:** qualquer usuário autenticado (`[09:34] Marcos`).
 - **Semântica:** retorna as **últimas 100 entregas** ordenadas por `createdAt DESC`, contendo resultado (sucesso/falha), tentativa, payload enviado, status/corpo da resposta e tempo de resposta (`durationMs`).
@@ -317,11 +347,20 @@ Os intervalos de backoff após cada falha seguem exatamente `[09:17] Diego`:
   }
 }
 ```
+**Response (`404 Not Found`):**
+```json
+{
+  "error": {
+    "code": "WEBHOOK_NOT_FOUND",
+    "message": "Webhook endpoint not found"
+  }
+}
+```
 - **Status codes:** `200 OK`, `401 Unauthorized`, `404 Not Found` (`WEBHOOK_NOT_FOUND`).
 
 ---
 
-### 6.7 `POST /api/v1/admin/webhooks/dead-letter/:id/replay` — Replay manual da DLQ
+### 5.7 `POST /api/v1/admin/webhooks/dead-letter/:id/replay` — Replay manual da DLQ
 
 - **Permissão:** **apenas role `ADMIN`** via `requireRole('ADMIN')` (`[09:35]–[09:36]`).
 - **Semântica:** reenfileira o evento da `webhook_dead_letter` na `webhook_outbox` como `PENDING` e registra log de auditoria com o `id` do usuário admin (`[09:18]`, `[09:36]`).
@@ -339,11 +378,20 @@ Os intervalos de backoff após cada falha seguem exatamente `[09:17] Diego`:
   "replayedAt": "2026-11-07T15:30:00.000Z"
 }
 ```
+**Response (`403 Forbidden`):**
+```json
+{
+  "error": {
+    "code": "FORBIDDEN",
+    "message": "Insufficient permissions"
+  }
+}
+```
 - **Status codes:** `202 Accepted`, `401 Unauthorized`, `403 Forbidden` (`FORBIDDEN` — operador sem role `ADMIN`), `404 Not Found` (`WEBHOOK_DEAD_LETTER_NOT_FOUND`), `409 Conflict` (`WEBHOOK_DLQ_ALREADY_REPLAYED` — caso se deseje bloquear duplo replay acidental; sujeito à confirmação).
 
 ---
 
-### 6.8 Contrato Outbound (Worker → Endpoint HTTPS do Cliente)
+### 5.8 Contrato Outbound (Worker → Endpoint HTTPS do Cliente)
 
 **Método e destino:** `POST <webhook_endpoint.url>` (TLS obrigatório, timeout de 10s).
 
@@ -374,9 +422,17 @@ Os intervalos de backoff após cada falha seguem exatamente `[09:17] Diego`:
 - **Sucesso:** qualquer resposta HTTP `2xx` dentro de 10 segundos.
 - **Falha (aciona retry/DLQ):** timeout (`>10s`), erro de rede/DNS/TLS ou qualquer status HTTP fora de `2xx`.
 
+**Exemplo de resposta de erro do endpoint do cliente (`503 Service Unavailable`):**
+```json
+{
+  "error": "Service temporarily unavailable"
+}
+```
+*(Qualquer resposta fora de `2xx` como esta tem seu `responseStatus` e `responseBody` registrados em `webhook_deliveries` com `success: false`, disparando a política de retry com backoff exponencial.)*
+
 ---
 
-## 7. Matriz de Erros (`WEBHOOK_*`)
+## 6. Matriz de erros previstos com códigos no padrão WEBHOOK_*
 
 Todas as classes herdam de `AppError` (`src/shared/errors/app-error.ts`) e das subclasses de `src/shared/errors/http-errors.ts`, sendo serializadas automaticamente pelo `errorMiddleware` (`src/middlewares/error.middleware.ts`) no formato `{ "error": { "code", "message", "details?" } }`.
 
@@ -390,13 +446,15 @@ Todas as classes herdam de `AppError` (`src/shared/errors/app-error.ts`) e das s
 | `WEBHOOK_INVALID_STATUS_FILTER` | `400` | `BadRequestError` | Lista `events` vazia ou contém valor fora do enum `OrderStatus`. | `[09:33]` (proposto) |
 | `WEBHOOK_DEAD_LETTER_NOT_FOUND` | `404` | `AppError` (status `404`) | Registro da DLQ inexistente no `POST /api/v1/admin/webhooks/dead-letter/:id/replay`. | `[09:18]`, `[09:35]` (proposto) |
 | `WEBHOOK_DELIVERY_FAILED` | interno (worker) | Log / `lastError` | Falha de rede, TLS ou HTTP não-2xx ao disparar para o endpoint do cliente (não retorna HTTP ao OMS). | `[09:15]`, `[09:42]` (proposto) |
-| `WEBHOOK_DELIVERY_TIMEOUT` | interno (worker) | Log / `lastError` | Endpoint do cliente não respondeu dentro de 10 segundos (`AbortController`). | `[09:42]` (proposto) |
+| `WEBHOOK_DELIVERY_TIMEOUT` | interno (worker) | Log / `lastError` | Endpoint do cliente não respondeu dentro de 10 segundos (`AbortSignal.timeout(10_000)`). | `[09:42]` (proposto) |
+| `WEBHOOK_ROTATION_IN_PROGRESS` | `409` (opcional) | `ConflictError` | Tentativa de iniciar nova rotação enquanto há uma janela de *grace period* de 24h ativa (a confirmar na revisão da Sofia). | `[09:21]–[09:22]` (proposto) |
+| `WEBHOOK_DLQ_ALREADY_REPLAYED` | `409` (opcional) | `ConflictError` | Tentativa de replay em registro da DLQ já reprocessado (caso se opte por bloquear duplo replay acidental). | `[09:18]`, `[09:35]` (proposto) |
 
 > **Nota de herança:** em `src/shared/errors/http-errors.ts`, `NotFoundError` fixa o código `'NOT_FOUND'` sem aceitar `code` customizado; por isso, erros `404` com prefixo `WEBHOOK_*` devem estender diretamente `AppError(message, 404, 'WEBHOOK_...')`. Erros transversais de autenticação/autorização (`UNAUTHORIZED` 401 e `FORBIDDEN` 403) e validação genérica Zod (`VALIDATION_ERROR` 400) reutilizam diretamente os códigos existentes em `src/shared/errors/http-errors.ts` e `src/middlewares/validate.middleware.ts`.
 
 ---
 
-## 8. Estratégias de Resiliência
+## 7. Estratégias de resiliência (timeouts, retries, backoff, fallback)
 
 | Mecanismo | Configuração / Comportamento | Justificativa / Origem |
 |---|---|---|
@@ -410,12 +468,12 @@ Todas as classes herdam de `AppError` (`src/shared/errors/app-error.ts`) e das s
 
 ---
 
-## 9. Observabilidade
+## 8. Observabilidade (métricas, logs, tracing)
 
 Reutiliza o **Pino** já configurado em `src/shared/logger/index.ts` (`[09:29] Bruno`). Os nomes de métricas abaixo são **(propostos)** para instrumentação operacional:
 
 ### Logs estruturados (Pino)
-- **Redação obrigatória:** adicionar `'*.secret'`, `'*.previousSecret'` e `'*.headers.x-signature'` (ou `'req.headers.x-signature'`) em `redactPaths` de `src/shared/logger/index.ts` para impedir vazamento de segredos em logs.
+- **Redação obrigatória:** adicionar `'*.secret'`, `'*.previousSecret'` e `'*.headers["x-signature"]'` (ou `'req.headers["x-signature"]'`) em `redactPaths` de `src/shared/logger/index.ts` para impedir vazamento de segredos em logs.
 - **Eventos de log esperados:**
   - `webhook_event_enqueued`: `eventId`, `orderId`, `webhookEndpointId`, `fromStatus`, `toStatus`.
   - `webhook_delivery_succeeded`: `eventId`, `webhookEndpointId`, `attempt`, `statusCode`, `durationMs`.
@@ -439,13 +497,13 @@ Reutiliza o **Pino** já configurado em `src/shared/logger/index.ts` (`[09:29] B
 
 ---
 
-## 10. Integração com o Sistema Existente
+## 9. Integração com o sistema existente
 
 Abaixo estão os arquivos reais do repositório e exatamente como o módulo de webhooks se integra com cada um:
 
 | Arquivo existente | Papel atual | Como o módulo de webhooks se integra |
 |---|---|---|
-| `src/modules/orders/order.service.ts` | Contém `OrderService.changeStatus(id, input, userId)`, `type TxClient = Prisma.TransactionClient` e a transação `$transaction` que atualiza pedido, histórico e estoque. | Dentro da mesma `this.prisma.$transaction(async (tx) => ...)`, logo após criar o `orderStatusHistory`, invoca a função pura `publishWebhookEvent(tx, refreshedOrder, from, to)` (sem injetar `WebhookRepository` no `OrderService`). Se a inserção na outbox falhar ou exceder 64KB, a transação sofre rollback (`[09:40]–[09:41]`). |
+| `src/modules/orders/order.service.ts` | Contém `OrderService.changeStatus(id, input, userId)`, `type TxClient = Prisma.TransactionClient` e a transação `$transaction` que atualiza pedido, histórico e estoque. | Dentro da mesma `this.prisma.$transaction(async (tx) => ...)`, logo após criar o `orderStatusHistory`, invoca a função pura `publishWebhookEvent(tx, refreshed, from, to)` (sem injetar `WebhookRepository` no `OrderService`). Se a inserção na outbox falhar ou exceder 64KB, a transação sofre rollback (`[09:40]–[09:41]`). |
 | `src/modules/orders/order.status.ts` | Define `canTransition`, `shouldDebitStock` e `shouldReplenishStock` sobre `OrderStatus`. | O módulo de webhooks reutiliza o enum `OrderStatus` do Prisma na validação Zod do campo `events` e respeita exclusivamente transições aprovadas por `canTransition` (só publica evento quando a mudança efetivamente ocorre). |
 | `src/routes/index.ts` | Centraliza `Controllers` e `buildApiRouter(controllers)` com `/auth`, `/users`, `/customers`, `/products`, `/orders`. | Adiciona `webhooks: WebhookController` ao tipo `Controllers` e monta `router.use('/webhooks', buildWebhookRouter(controllers.webhooks))` e `router.use('/admin/webhooks', buildWebhookAdminRouter(controllers.webhooks))`. |
 | `src/app.ts` | Instancia repositórios/services/controllers em `buildControllers(prisma)` e registra `/api/v1`. | Instancia `WebhookRepository`, `WebhookService` e `WebhookController` em `buildControllers(prisma)`, mantendo o mesmo padrão de injeção de dependência dos demais módulos. |
@@ -460,6 +518,13 @@ Abaixo estão os arquivos reais do repositório e exatamente como o módulo de w
 | `src/shared/http/response.ts` | Exporta `paginated(...)` e `PaginatedResponse<T>`. | Reutilizado em `GET /api/v1/webhooks` e `GET /api/v1/webhooks/:id/deliveries`. |
 | `prisma/schema.prisma` | Define `Customer`, `User`, `Order`, `OrderStatusHistory`, `OrderStatus`, `UserRole` com PK UUID `@db.Char(36)`. | Recebe os novos modelos `WebhookEndpoint`, `WebhookOutbox`, `WebhookDelivery`, `WebhookDeadLetter` e o enum de status da outbox, além das relações inversas em `Customer` e `User`. |
 | `package.json` | Define scripts `dev`, `build`, `start`, `test`, etc. | Adiciona script `"worker": "tsx --env-file=.env src/worker.ts"` (e equivalente compilado se desejado) (`[09:11] Larissa`). |
+
+### Resumo das novas tabelas referenciadas neste documento
+Todas seguem PK UUID (`@id @default(uuid()) @db.Char(36)`) e `@@map` em *snake_case*, conforme `prisma/schema.prisma` (`[09:51] Larissa`):
+- **`webhook_endpoints` (`WebhookEndpoint`, proposto):** `id`, `customerId` (FK `customers.id`), `url` (HTTPS), `secret`, `previousSecret?`, `previousSecretExpiresAt?` (+24h), `events` (`Json` de `OrderStatus`), `active` (`Boolean`), `createdAt`, `updatedAt`. Índice `[customerId, active]`.
+- **`webhook_outbox` (`WebhookOutbox`):** `id` (UUID = `event_id`/`X-Event-Id`), `webhookEndpointId` (FK), `orderId`, `eventType`, `payload` (`Json`, snapshot na inserção), `status` (`PENDING`, `PROCESSING`, `FAILED`, `DELIVERED` — `[09:08] Diego`), `attempts`, `nextAttemptAt`, `lastError?`, `createdAt`, `updatedAt`. Índices `[status, nextAttemptAt, createdAt]` e `[createdAt]`.
+- **`webhook_deliveries` (`WebhookDelivery`, proposto):** histórico das tentativas para `GET /api/v1/webhooks/:id/deliveries` (`id`, `outboxId`, `webhookEndpointId` FK, `eventId`, `attempt`, `success`, `requestPayload`, `responseStatus?`, `responseBody?`, `durationMs`, `errorMessage?`, `createdAt`).
+- **`webhook_dead_letter` (`WebhookDeadLetter`):** falhas permanentes pós-5 retries (`id`, `originalOutboxId`, `webhookEndpointId` FK, `eventId`, `orderId`, `payload`, `failureReason`, `attempts`, `failedAt`, `replayedAt?`, `replayedById?` FK `users.id` — `[09:18] Diego`).
 
 ### Estrutura de arquivos proposta para o novo módulo
 ```text
@@ -480,7 +545,7 @@ src/
 
 ---
 
-## 11. Dependências e Compatibilidade
+## 10. Dependências e compatibilidade
 
 - **Runtime e libs existentes (`package.json`):** Node `>=20` (`type: "module"`) já fornece nativamente `node:crypto` (HMAC-SHA256 e geração segura de secret via `randomBytes`) e `fetch` + `AbortSignal.timeout`. Não é necessário adicionar novas dependências externas de fila, HTTP ou criptografia.
 - **Reuso de dependências instaladas:** `@prisma/client` `5.22.0`, `express` `4.21.1`, `zod` `3.23.8`, `pino` `9.5.0`, `uuid` `11.0.3`, `vitest` `2.1.4` + `supertest` `7.0.0`.
@@ -489,7 +554,7 @@ src/
 
 ---
 
-## 12. Critérios de Aceite Técnicos
+## 11. Critérios de aceite técnicos
 
 - [ ] Transição válida em `PATCH /api/v1/orders/:id/status` grava evento em `webhook_outbox` na mesma transação quando há webhook ativo inscrito no novo `toStatus`, e **não** grava quando não há inscrição para aquele status.
 - [ ] Falha simulada na inserção da outbox (incluindo payload > 64KB) realiza rollback integral de `orders.status`, `order_status_history` e `products.stockQuantity`.
@@ -506,7 +571,7 @@ src/
 
 ---
 
-## 13. Riscos Técnicos e Mitigação
+## 12. Riscos e mitigação
 
 | Risco | Impacto | Probabilidade | Mitigação |
 |---|---|---|---|

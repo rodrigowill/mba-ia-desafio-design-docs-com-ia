@@ -15,7 +15,7 @@
 
 ---
 
-## 1. Resumo e Contexto da Feature
+## Resumo e contexto da feature
 
 O Order Management System (OMS) gerencia o ciclo de vida completo de pedidos (`PENDING` → `PAID` → `PROCESSING` → `SHIPPED` → `DELIVERED` / `CANCELLED`, conforme `prisma/schema.prisma` e `src/modules/orders/order.status.ts`), mas não possui qualquer mecanismo de notificação externa, fila ou evento.
 
@@ -23,7 +23,7 @@ Esta feature introduz um subsistema de **webhooks *outbound*** para notificar si
 
 ---
 
-## 2. Problema e Motivação
+## Problema e motivação
 
 Três clientes B2B — **Atlas Comercial**, **MaxDistribuição** e **Nova Cargo** — solicitaram formalmente notificações em tempo real sobre mudanças de status dos seus pedidos (`[09:00] Marcos`).
 
@@ -34,7 +34,7 @@ Atualmente:
 
 ---
 
-## 3. Público-Alvo e Cenários de Uso
+## Público-alvo e cenários de uso
 
 ### Público-alvo
 1. **Clientes B2B integrados à API (Atlas Comercial, MaxDistribuição, Nova Cargo):** consumidores finais das notificações, que operam sistemas próprios capazes de receber requisições HTTPS autenticadas e deduplicar eventos (`[09:00]`, `[09:20]`, `[09:25]`).
@@ -51,7 +51,7 @@ Atualmente:
 
 ---
 
-## 4. Objetivos e Métricas de Sucesso
+## Objetivos e métricas de sucesso
 
 | Objetivo | Métrica | Meta quantitativa / Critério | Origem |
 |---|---|---|---|
@@ -64,7 +64,7 @@ Atualmente:
 
 ---
 
-## 5. Escopo
+## Escopo (incluso e fora de escopo)
 
 ### Incluso nesta entrega
 - Webhooks **outbound** (OMS → endpoint HTTPS do cliente) disparados em mudanças de status de pedidos (`[09:02]–[09:03]`, `[09:40]`).
@@ -89,7 +89,7 @@ Atualmente:
 
 ---
 
-## 6. Requisitos Funcionais
+## Requisitos funcionais
 
 | ID | Requisito | Origem |
 |---|---|---|
@@ -108,7 +108,7 @@ Atualmente:
 
 ---
 
-## 7. Requisitos Não Funcionais
+## Requisitos não funcionais
 
 | Categoria | Requisito | Origem |
 |---|---|---|
@@ -125,7 +125,7 @@ Atualmente:
 
 ---
 
-## 8. Decisões e Trade-offs Principais
+## Decisões e trade-offs principais
 
 As decisões técnicas fechadas na reunião estão documentadas em detalhe nos ADRs; abaixo, o resumo de impacto para produto e negócio:
 
@@ -138,7 +138,7 @@ As decisões técnicas fechadas na reunião estão documentadas em detalhe nos A
 
 ---
 
-## 9. Dependências
+## Dependências
 
 - **Padrão do código e banco existentes:** o módulo seguirá a arquitetura e utilitários existentes do repositório (`OrderService.changeStatus` em `src/modules/orders/order.service.ts`, `OrderStatus` em `src/modules/orders/order.status.ts`, `prisma/schema.prisma`, `requireRole('ADMIN')` em `src/middlewares/auth.middleware.ts`, `src/middlewares/error.middleware.ts`, `src/middlewares/validate.middleware.ts`, `src/shared/errors/app-error.ts`, `src/shared/logger/index.ts` e `src/routes/index.ts`). O mapeamento arquivo a arquivo está detalhado em [docs/FDD.md](FDD.md).
 - **Aprovação e revisão de segurança:** janela obrigatória de **2 dias úteis** reservada para Sofia revisar geração de *secret*, implementação de HMAC e validações antes do deploy em produção (`[09:46]–[09:47]`).
@@ -148,7 +148,7 @@ As decisões técnicas fechadas na reunião estão documentadas em detalhe nos A
 
 ---
 
-## 10. Riscos e Mitigação
+## Riscos e mitigação
 
 | Risco | Probabilidade | Impacto | Mitigação | Origem |
 |---|---|---|---|---|
@@ -162,7 +162,7 @@ As decisões técnicas fechadas na reunião estão documentadas em detalhe nos A
 
 ---
 
-## 11. Critérios de Aceitação
+## Critérios de aceitação
 
 - [ ] Usuário autenticado consegue cadastrar (`POST`), listar (`GET`), editar (`PATCH`) e remover (`DELETE`) webhooks especificando `customer_id`, URL `https://` e lista de status desejada.
 - [ ] Cadastro com URL `http://` é recusado com erro de validação.
@@ -179,7 +179,7 @@ As decisões técnicas fechadas na reunião estão documentadas em detalhe nos A
 
 ---
 
-## 12. Estratégia de Testes e Validação
+## Estratégia de testes e validação
 
 A validação aproveitará a suíte já existente no repositório (`vitest` e `supertest`, conforme `package.json`, no mesmo padrão de `tests/orders.test.ts` e `tests/auth.test.ts`):
 

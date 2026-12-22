@@ -5,7 +5,7 @@ Este documento mapeia os itens identificáveis registrados em `docs/PRD.md`, `do
 > **Convenções:**
 > - **Fonte = `TRANSCRICAO`**: indica requisito, decisão, restrição, alternativa descartada, questão em aberto, risco ou prazo originado na reunião, referenciado no formato `[hh:mm] Nome`.
 > - **Fonte = `CODIGO`**: indica componente, padrão arquitetural, tabela, middleware, erro ou dependência pré-existente no repositório, referenciado pelo caminho exato do arquivo.
-> - **Resumo de cobertura** (verificado sobre a tabela abaixo): **140 itens** rastreados — **116** com `Fonte = TRANSCRICAO` (**82,9%**) e **24** com `Fonte = CODIGO` (**17,1%**), cobrindo todos os documentos do pacote.
+> - **Resumo de cobertura** (verificado sobre a tabela abaixo): **135 itens** rastreados — **111** com `Fonte = TRANSCRICAO` (**82,2%**) e **24** com `Fonte = CODIGO` (**17,8%**), cobrindo todos os documentos do pacote.
 
 ## Matriz de Rastreabilidade
 
@@ -42,7 +42,7 @@ Este documento mapeia os itens identificáveis registrados em `docs/PRD.md`, `do
 | PRD-NFR-01 | docs/PRD.md | Requisito Não Funcional | Latência inferior a 10 segundos com polling do worker a cada 2 segundos | TRANSCRICAO | [09:10] Larissa |
 | PRD-NFR-02 | docs/PRD.md | Requisito Não Funcional | Timeout HTTP de 10 segundos por chamada outbound do worker | TRANSCRICAO | [09:42] Diego |
 | PRD-NFR-03 | docs/PRD.md | Requisito Não Funcional | Entrega *at-least-once* com UUID `X-Event-Id` para deduplicação pelo cliente | TRANSCRICAO | [09:25] Diego |
-| PRD-NFR-04 | docs/PRD.md | Requisito Não Funcional | Consistência transacional entre pedido, histórico, estoque e inserção na outbox | TRANSCRICAO | [09:06] Diego |
+| PRD-NFR-04 | docs/PRD.md | Requisito Não Funcional | Consistência transacional entre pedido, histórico, estoque e inserção na outbox | TRANSCRICAO | [09:04] Bruno; [09:06] Diego |
 | PRD-NFR-05 | docs/PRD.md | Requisito Não Funcional | TLS obrigatório (`https://`); rejeitar URLs `http://` na validação | TRANSCRICAO | [09:23] Sofia |
 | PRD-NFR-06 | docs/PRD.md | Requisito Não Funcional | Assinatura `HMAC-SHA256` sobre o corpo com secret única por endpoint | TRANSCRICAO | [09:20] Sofia |
 | PRD-NFR-07 | docs/PRD.md | Requisito Não Funcional | Limite máximo de payload de 64KB, gerando erro explícito sem truncamento | TRANSCRICAO | [09:24] Larissa |
@@ -53,7 +53,7 @@ Este documento mapeia os itens identificáveis registrados em `docs/PRD.md`, `do
 | PRD-DEP-03 | docs/PRD.md | Dependência | Suíte de testes existente (`vitest` e `supertest`) utilizada para validação unitária e de integração | CODIGO | package.json |
 | PRD-RSK-01 | docs/PRD.md | Risco | Churn da Atlas Comercial caso a entrega ultrapasse o prazo comercial | TRANSCRICAO | [09:00] Marcos |
 | PRD-RSK-02 | docs/PRD.md | Risco | Cliente não deduplicar eventos (*at-least-once*) e processar transições duplicadas | TRANSCRICAO | [09:25] Sofia |
-| PRD-RSK-03 | docs/PRD.md | Risco | Vazamento de secret em logs (como já ocorreu em cliente); mitigado por secret única e redação | TRANSCRICAO | [09:22] Diego |
+| PRD-RSK-03 | docs/PRD.md | Risco | Vazamento de secret em logs (como já ocorreu em cliente); mitigado por secret única e redação (ver FDD-OBS-02) | TRANSCRICAO | [09:21] Sofia; [09:22] Diego |
 | PRD-RSK-04 | docs/PRD.md | Risco | Cliente lento travar throughput do worker; mitigado por timeout HTTP de 10 segundos | TRANSCRICAO | [09:42] Diego |
 | PRD-RSK-05 | docs/PRD.md | Risco | Rajada de eventos (ex.: 50 pedidos/min) sem rate limiting por cliente | TRANSCRICAO | [09:38] Diego |
 | PRD-RSK-06 | docs/PRD.md | Risco | Crescimento contínuo da outbox sem rotina de arquivamento após 30 dias | TRANSCRICAO | [09:08] Diego |
@@ -76,11 +76,6 @@ Este documento mapeia os itens identificáveis registrados em `docs/PRD.md`, `do
 | RFC-OPEN-04 | docs/RFC.md | Questão em Aberto | Quando endurecer RBAC para o CRUD de configuração de webhooks | TRANSCRICAO | [09:37] Sofia |
 | RFC-OPEN-05 | docs/RFC.md | Questão em Aberto | Alertas proativos por e-mail após falhas consecutivas (próxima fase) | TRANSCRICAO | [09:37] Larissa |
 | RFC-OPEN-06 | docs/RFC.md | Questão em Aberto | Validação dos detalhes de geração de secret e HMAC durante a rotação de 24h | TRANSCRICAO | [09:46] Sofia |
-| FDD-MOD-01 | docs/FDD.md | Modelo de Dados | Tabela `webhook_endpoints` (`url`, `secret`, `customer_id`, `active`, filtro de eventos e rotação) | TRANSCRICAO | [09:21] Bruno |
-| FDD-MOD-02 | docs/FDD.md | Modelo de Dados | Tabela `webhook_outbox` com status (`PENDING`, `PROCESSING`, `FAILED`, `DELIVERED`) e índices em `status`/`created_at` | TRANSCRICAO | [09:08] Diego |
-| FDD-MOD-03 | docs/FDD.md | Modelo de Dados | Tabela `webhook_deliveries` para histórico das últimas 100 entregas por webhook | TRANSCRICAO | [09:34] Marcos |
-| FDD-MOD-04 | docs/FDD.md | Modelo de Dados | Tabela `webhook_dead_letter` separada com payload, motivo da falha e timestamp | TRANSCRICAO | [09:18] Diego |
-| FDD-MOD-05 | docs/FDD.md | Modelo de Dados | Chaves primárias UUID (`@db.Char(36)`) seguindo o padrão das entidades existentes | TRANSCRICAO | [09:51] Larissa |
 | FDD-FLX-01 | docs/FDD.md | Fluxo | Inserção do evento na outbox via função pura `publishWebhookEvent(tx, order, fromStatus, toStatus)` | TRANSCRICAO | [09:41] Bruno |
 | FDD-FLX-02 | docs/FDD.md | Fluxo | Leitura em batch pequeno pelo worker a cada 2s em ordem de `created_at` | TRANSCRICAO | [09:09] Diego |
 | FDD-FLX-03 | docs/FDD.md | Fluxo | Progressão de backoff exponencial (`1m`, `5m`, `30m`, `2h`, `12h`) até 5 tentativas de retry após a falha inicial | TRANSCRICAO | [09:17] Diego |
@@ -98,7 +93,7 @@ Este documento mapeia os itens identificáveis registrados em `docs/PRD.md`, `do
 | FDD-ERR-01 | docs/FDD.md | Erro | Código `WEBHOOK_NOT_FOUND` (404) no padrão `WEBHOOK_*` | TRANSCRICAO | [09:28] Bruno |
 | FDD-ERR-02 | docs/FDD.md | Erro | Código `WEBHOOK_INVALID_URL` (400) para URLs não-HTTPS ou inválidas | TRANSCRICAO | [09:28] Bruno |
 | FDD-ERR-03 | docs/FDD.md | Erro | Código `WEBHOOK_SECRET_REQUIRED` quando secret estiver ausente | TRANSCRICAO | [09:28] Bruno |
-| FDD-ERR-04 | docs/FDD.md | Erro | Código `WEBHOOK_PAYLOAD_TOO_LARGE` (422) para payload acima de 64KB sem truncamento | TRANSCRICAO | [09:23] Sofia |
+| FDD-ERR-04 | docs/FDD.md | Erro | Código `WEBHOOK_PAYLOAD_TOO_LARGE` (422) para payload acima de 64KB sem truncamento | TRANSCRICAO | [09:23] Sofia; [09:24] Diego |
 | FDD-ERR-05 | docs/FDD.md | Erro | Prefixo `WEBHOOK_` padronizado para todos os códigos de erro do módulo | TRANSCRICAO | [09:29] Larissa |
 | FDD-ERR-06 | docs/FDD.md | Erro | Reuso de `AppError` (direto para `404` com `WEBHOOK_*`) e subclasses de `http-errors.ts` (`BadRequestError`, `UnprocessableEntityError`, etc.) | CODIGO | src/shared/errors/app-error.ts |
 | FDD-ERR-07 | docs/FDD.md | Erro | Subclasses de erro de domínio existentes (`InvalidStatusTransitionError`, `InsufficientStockError`) como modelo | CODIGO | src/shared/errors/http-errors.ts |
@@ -140,7 +135,7 @@ Este documento mapeia os itens identificáveis registrados em `docs/PRD.md`, `do
 | ADR-003-DLQ | docs/adrs/ADR-003-politica-de-retry-backoff-e-dlq.md | Decisão | Replay manual da DLQ restrito à role `ADMIN` via `requireRole` com auditoria | TRANSCRICAO | [09:36] Larissa |
 | ADR-004 | docs/adrs/ADR-004-autenticacao-hmac-sha256-e-rotacao-de-secret.md | Decisão | Assinatura HMAC-SHA256 sobre payload com secret única por endpoint e rotação de 24h | TRANSCRICAO | [09:22] Sofia |
 | ADR-004-ALT1 | docs/adrs/ADR-004-autenticacao-hmac-sha256-e-rotacao-de-secret.md | Trade-off | Descarte de secret global da plataforma por raio de impacto em vazamento | TRANSCRICAO | [09:21] Sofia |
-| ADR-004-SEC | docs/adrs/ADR-004-autenticacao-hmac-sha256-e-rotacao-de-secret.md | Restrição | TLS obrigatório (`https://`) e revisão de segurança de 2 dias úteis antes do deploy | TRANSCRICAO | [09:23] Sofia |
+| ADR-004-SEC | docs/adrs/ADR-004-autenticacao-hmac-sha256-e-rotacao-de-secret.md | Restrição | TLS obrigatório (`https://`) e revisão de segurança de 2 dias úteis antes do deploy | TRANSCRICAO | [09:23] Sofia; [09:46] Sofia |
 | ADR-005 | docs/adrs/ADR-005-entrega-at-least-once-com-event-id.md | Decisão | Garantia de entrega *at-least-once* com `X-Event-Id` UUID para deduplicação pelo cliente | TRANSCRICAO | [09:26] Larissa |
 | ADR-005-ALT1 | docs/adrs/ADR-005-entrega-at-least-once-com-event-id.md | Trade-off | Descarte de *exactly-once* em favor do padrão de mercado (Stripe, GitHub) | TRANSCRICAO | [09:25] Diego |
 | ADR-006 | docs/adrs/ADR-006-reuso-dos-padroes-existentes-do-projeto.md | Decisão | Reuso de `src/modules/webhooks/`, `AppError`, `WEBHOOK_`, Zod, Pino e `errorMiddleware` | TRANSCRICAO | [09:27] Bruno |
@@ -150,4 +145,4 @@ Este documento mapeia os itens identificáveis registrados em `docs/PRD.md`, `do
 | ADR-007-FLT | docs/adrs/ADR-007-snapshot-do-payload-e-filtragem-na-insercao.md | Decisão | Filtrar eventos pelos status assinados na inserção da outbox (não insere sem assinatura ativa) | TRANSCRICAO | [09:34] Diego |
 | ADR-007-PAY | docs/adrs/ADR-007-snapshot-do-payload-e-filtragem-na-insercao.md | Decisão | Payload enxuto sem `items` (cliente consulta `GET /api/v1/orders/:id` se precisar de detalhes) | TRANSCRICAO | [09:44] Bruno |
 | ADR-008 | docs/adrs/ADR-008-ordenacao-implicita-por-pedido-em-single-worker.md | Decisão | Topologia *single-worker* com ordenação implícita por `order_id` via `created_at` | TRANSCRICAO | [09:12] Diego |
-| ADR-008-LIM | docs/adrs/ADR-008-ordenacao-implicita-por-pedido-em-single-worker.md | Restrição | Ausência de garantia de ordenação global documentada como limitação conhecida | TRANSCRICAO | [09:14] Marcos |
+| ADR-008-LIM | docs/adrs/ADR-008-ordenacao-implicita-por-pedido-em-single-worker.md | Restrição | Ausência de garantia de ordenação global documentada como limitação conhecida | TRANSCRICAO | [09:13] Larissa |
